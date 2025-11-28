@@ -1,0 +1,379 @@
+import os
+import pandas as pd
+import numpy as np
+import matplotlib.pyplot as plt
+from datetime import timedelta
+from sklearn.model_selection import TimeSeriesSplit, GridSearchCV
+from sklearn.pipeline import Pipeline
+from sklearn.compose import ColumnTransformer
+from sklearn.impute import SimpleImputer
+from sklearn.preprocessing import StandardScaler, OneHotEncoder
+from sklearn.linear_model import LogisticRegression
+from sklearn.ensemble import RandomForestClassifier
+from sklearn.metrics import precision_recall_curve, average_precision_score, precision_score, recall_score, f1_score, make_scorer
+import warnings
+warnings.filterwarnings("ignore")
+RANDOM_STATE = 42
+
+# -----------------------
+# USER PARAMETERS (edit these)
+DATA_PATH = "/content/marketplace_transactions.csv"   # where the file will be after upload
+HORIZON_DAYS = 90            # churn horizon
+ACTIVE_WITHIN_DAYS = None    # if int (e.g., 180) restrict snapshots to customers with an order within this many days before snapshot (recommended)
+PRECISION_TARGET = 0.60      # threshold selection: first attempt to meet this precision
+TOP_K_PERCENT = None         # instead of precision target, set to e.g. 5 to flag top 5% of customers (set None to ignore)
+SAVE_PATH = "/content/churn_scores.csv"
+# -----------------------
+
+# If running in Colab, upload file (quick UI)
+if not os.path.exists(DATA_PATH):
+    print("Upload the CSV file (marketplace_transactions.csv) in the file-picker that opens.")
+    from google.colab import files
+    uploaded = files.upload()
+    # move the uploaded file to DATA_PATH if present
+    if len(uploaded)==0:
+        raise FileNotFoundError("No file uploaded. Please upload marketplace_transactions.csv")
+    # pick the first uploaded file (or specifically marketplace_transactions.csv)
+    first = list(uploaded.keys())[0]
+    os.rename(first, DATA_PATH)
+    print("Uploaded:", DATA_PATH)
+
+# ---------- Load ----------
+df = pd.read_csv(DATA_PATH, parse_dates=['Date'] if 'Date' in pd.read_csv(DATA_PATH, nrows=0).columns else None)
+df = df.sort_values('Date')
+print("Loaded", DATA_PATH, "shape:", df.shape)
+print("Columns:", list(df.columns))
+
+# ---------- Snapshot & labels (no peeking) ----------
+max_date = df['Date'].max()
+label_cutoff = max_date - pd.Timedelta(days=HORIZON_DAYS)
+print(f"Data max date: {max_date.date()}, label_cutoff (snapshots must be <=): {label_cutoff.date()}")
+
+# Customers with at least one transaction <= label_cutoff
+df_cutoff = df[df['Date'] <= label_cutoff].copy()
+latest_idx = df_cutoff.groupby('Customer_ID')['Date'].idxmax().dropna()
+snapshot_df = df_cutoff.loc[latest_idx].reset_index(drop=True)
+
+# Optionally restrict to customers who were active within ACTIVE_WITHIN_DAYS before snapshot (targets "recently active" users)
+if ACTIVE_WITHIN_DAYS is not None:
+    def had_recent_activity(cid, snap_date):
+        low = snap_date - pd.Timedelta(days=ACTIVE_WITHIN_DAYS)
+        return ((df['Customer_ID']==cid) & (df['Date']>=low) & (df['Date']<=snap_date)).any()
+    mask_recent = snapshot_df.apply(lambda r: had_recent_activity(r['Customer_ID'], r['Date']), axis=1)
+    snapshot_df = snapshot_df[mask_recent].reset_index(drop=True)
+    print(f"After active-within-{ACTIVE_WITHIN_DAYS}d filter, snapshots:", snapshot_df.shape[0])
+
+print("Snapshots (customers considered):", snapshot_df.shape[0])
+
+# Label: churn=1 if no orders in (snapshot_date, snapshot_date + HORIZON]
+def label_for_row(row, transactions, horizon_days=HORIZON_DAYS):
+    cid = row['Customer_ID']; snap = row['Date']; end = snap + pd.Timedelta(days=horizon_days)
+    return 0 if ((transactions['Customer_ID']==cid) & (transactions['Date']>snap) & (transactions['Date']<=end)).any() else 1
+
+snapshot_df['churn'] = snapshot_df.apply(label_for_row, axis=1, transactions=df)
+print("Churn distribution in snapshot set:\n", snapshot_df['churn'].value_counts())
+
+# ---------- Feature engineering (aggregations using transactions <= snapshot_date) ----------
+def agg_features_for_snapshot(row, transactions):
+    cid = row['Customer_ID']; snap = row['Date']
+    tr = transactions[(transactions['Customer_ID']==cid) & (transactions['Date'] <= snap)].copy()
+    res = {}
+    # safe defaults
+    if tr.shape[0] == 0:
+        res.update({
+            'recency_days': np.nan,
+            'lifetime_orders': 0,
+            'frequency_90d': 0,
+            'frequency_365d': 0,
+            'monetary_total_90d': 0.0,
+            'monetary_avg_order': np.nan,
+            'avg_days_between_orders': np.nan,
+            'avg_session_duration': np.nan,
+            'avg_pages_viewed': np.nan,
+            'num_categories_bought': 0,
+            'avg_customer_rating': np.nan,
+            'pct_orders_with_discount': 0.0,
+            'had_order_last_30d': 0,
+            'most_common_device': 'UNKNOWN',
+            'most_common_payment': 'UNKNOWN',
+            'preferred_category': 'UNKNOWN',
+            'city': 'UNKNOWN'
+        })
+        return res
+
+    res['recency_days'] = (snap - tr['Date'].max()).days
+    res['lifetime_orders'] = tr.shape[0]
+    res['frequency_90d'] = tr[tr['Date'] >= (snap - pd.Timedelta(days=90))].shape[0]
+    res['frequency_365d'] = tr[tr['Date'] >= (snap - pd.Timedelta(days=365))].shape[0]
+    res['monetary_total_90d'] = tr[tr['Date'] >= (snap - pd.Timedelta(days=90))]['Total_Amount'].sum() if 'Total_Amount' in tr.columns else 0.0
+    res['monetary_avg_order'] = tr['Total_Amount'].mean() if 'Total_Amount' in tr.columns else np.nan
+    dates_sorted = tr['Date'].sort_values()
+    res['avg_days_between_orders'] = dates_sorted.diff().dt.days.dropna().mean() if len(dates_sorted) >= 2 else np.nan
+    res['avg_session_duration'] = tr['Session_Duration_Minutes'].mean() if 'Session_Duration_Minutes' in tr.columns else np.nan
+    res['avg_pages_viewed'] = tr['Pages_Viewed'].mean() if 'Pages_Viewed' in tr.columns else np.nan
+    res['num_categories_bought'] = tr['Product_Category'].nunique() if 'Product_Category' in tr.columns else 0
+    res['avg_customer_rating'] = tr['Customer_Rating'].mean() if 'Customer_Rating' in tr.columns else np.nan
+    res['pct_orders_with_discount'] = (tr['Discount_Amount'] > 0).mean() if 'Discount_Amount' in tr.columns else 0.0
+    res['had_order_last_30d'] = int(tr[tr['Date'] >= (snap - pd.Timedelta(days=30))].shape[0] > 0)
+
+    # categorical modes
+    res['most_common_device'] = tr['Device_Type'].mode().iloc[0] if 'Device_Type' in tr.columns and tr['Device_Type'].notnull().any() else 'UNKNOWN'
+    res['most_common_payment'] = tr['Payment_Method'].mode().iloc[0] if 'Payment_Method' in tr.columns and tr['Payment_Method'].notnull().any() else 'UNKNOWN'
+    res['preferred_category'] = tr['Product_Category'].mode().iloc[0] if 'Product_Category' in tr.columns and tr['Product_Category'].notnull().any() else 'UNKNOWN'
+    res['city'] = tr.sort_values('Date').iloc[-1]['City'] if 'City' in tr.columns else 'UNKNOWN'
+
+    return res
+
+# Build feature table
+feature_rows = []
+for _, row in snapshot_df.iterrows():
+    feats = agg_features_for_snapshot(row, df)
+    feats['Customer_ID'] = row['Customer_ID']
+    feats['snapshot_date'] = row['Date']
+    feats['churn'] = row['churn']
+    feature_rows.append(feats)
+
+Xy = pd.DataFrame(feature_rows)
+print("Feature table shape:", Xy.shape)
+display(Xy.head(5))
+
+# ---------- Prepare X and y ----------
+NUMERIC_FEATURES = [
+    'recency_days','lifetime_orders','frequency_90d','frequency_365d',
+    'monetary_total_90d','monetary_avg_order','avg_days_between_orders',
+    'avg_session_duration','avg_pages_viewed','num_categories_bought',
+    'avg_customer_rating','pct_orders_with_discount','had_order_last_30d'
+]
+CAT_FEATURES = ['most_common_device','most_common_payment','preferred_category','city']
+
+X = Xy[NUMERIC_FEATURES + CAT_FEATURES].copy()
+y = Xy['churn'].astype(int).copy()
+
+# ---------- Preprocessing pipeline ----------
+numeric_transformer = Pipeline([
+    ('imputer', SimpleImputer(strategy='median')),
+    ('scaler', StandardScaler())
+])
+categorical_transformer = Pipeline([
+    ('imputer', SimpleImputer(strategy='constant', fill_value='MISSING')),
+    ('onehot', OneHotEncoder(handle_unknown='ignore', sparse_output=False))
+])
+preprocessor = ColumnTransformer([
+    ('num', numeric_transformer, NUMERIC_FEATURES),
+    ('cat', categorical_transformer, CAT_FEATURES)
+])
+
+# ---------- Model pipelines ----------
+lr_pipe = Pipeline([
+    ('preproc', preprocessor),
+    ('clf', LogisticRegression(solver='saga', max_iter=2000, random_state=RANDOM_STATE))
+])
+rf_pipe = Pipeline([
+    ('preproc', preprocessor),
+    ('clf', RandomForestClassifier(random_state=RANDOM_STATE, n_jobs=1))
+])
+
+# ---------- Time-aware train/test split ----------
+Xy['snapshot_date'] = pd.to_datetime(Xy['snapshot_date'])
+unique_dates = np.sort(Xy['snapshot_date'].unique())
+split_idx = int(len(unique_dates) * 0.8)
+train_dates = unique_dates[:split_idx]
+test_dates = unique_dates[split_idx:]
+train_mask = Xy['snapshot_date'].isin(train_dates)
+test_mask = Xy['snapshot_date'].isin(test_dates)
+
+X_train, y_train = X.loc[train_mask].reset_index(drop=True), y[train_mask].reset_index(drop=True)
+X_test, y_test = X.loc[test_mask].reset_index(drop=True), y[test_mask].reset_index(drop=True)
+meta_test = Xy.loc[test_mask].reset_index(drop=True)
+
+print("Train/test snapshots:", X_train.shape[0], X_test.shape[0])
+print("Train churn rate:", y_train.mean(), "Test churn rate:", y_test.mean())
+
+# ---------- Hyperparameter search (small grid, time-aware CV, optimize PR-AUC/average_precision) ----------
+tscv = TimeSeriesSplit(n_splits=3)
+ap_scorer = make_scorer(average_precision_score, needs_proba=True)
+
+lr_grid = {'clf__C': [0.01, 0.1, 1.0], 'clf__class_weight': [None, 'balanced']}
+rf_grid = {'clf__n_estimators': [100], 'clf__max_depth': [6, 12, None], 'clf__min_samples_leaf': [1, 5], 'clf__class_weight': [None, 'balanced']}
+
+print("Tuning Logistic Regression (small grid)...")
+lr_search = GridSearchCV(lr_pipe, lr_grid, cv=tscv, scoring=ap_scorer, n_jobs=1)
+lr_search.fit(X_train, y_train)
+print("LR best params:", lr_search.best_params_, "CV AP:", lr_search.best_score_)
+
+print("Tuning Random Forest (small grid)...")
+rf_search = GridSearchCV(rf_pipe, rf_grid, cv=tscv, scoring=ap_scorer, n_jobs=1)
+rf_search.fit(X_train, y_train)
+print("RF best params:", rf_search.best_params_, "CV AP:", rf_search.best_score_)
+
+best_lr = lr_search.best_estimator_
+best_rf = rf_search.best_estimator_
+
+# ---------- Evaluate on test ----------
+lr_probs = best_lr.predict_proba(X_test)[:,1]
+rf_probs = best_rf.predict_proba(X_test)[:,1]
+lr_ap = average_precision_score(y_test, lr_probs)
+rf_ap = average_precision_score(y_test, rf_probs)
+print("Test PR-AUC (avg precision) - LR:", lr_ap, " RF:", rf_ap)
+
+# Choose best single model
+if lr_ap >= rf_ap:
+    best_model = best_lr
+    best_probs = lr_probs
+    chosen_name = "LogisticRegression"
+else:
+    best_model = best_rf
+    best_probs = rf_probs
+    chosen_name = "RandomForest"
+print("Chosen model:", chosen_name)
+
+# ---------- Precision-Recall curve ----------
+precision, recall, thresholds = precision_recall_curve(y_test, best_probs)
+ap = average_precision_score(y_test, best_probs)
+plt.figure(figsize=(6,6))
+plt.plot(recall, precision, label=f'AP={ap:.3f}')
+plt.xlabel('Recall')
+plt.ylabel('Precision')
+plt.title('Precision-Recall Curve')
+plt.legend()
+plt.grid()
+plt.show()
+
+# ---------- Threshold selection ----------
+chosen_threshold = None
+reason = ""
+# Option 1: use PRECISION_TARGET
+if PRECISION_TARGET is not None:
+    # find thresholds with precision >= target; choose the one with max recall among them
+    choices = [(t,p,r) for t,p,r in zip(np.append(thresholds, 1.0), np.append(precision, 0), np.append(recall, 0))]
+    candidates = [c for c in choices if c[1] >= PRECISION_TARGET]
+    if len(candidates) > 0:
+        chosen = max(candidates, key=lambda x: x[2])
+        chosen_threshold, chosen_prec, chosen_rec = chosen
+        reason = f"Precision >= {PRECISION_TARGET} (precision={chosen_prec:.3f}, recall={chosen_rec:.3f})"
+    else:
+        # fallback: choose threshold maximizing F1
+        f1s = [(t, (2*p*r/(p+r)) if (p+r)>0 else 0) for (t,p,r) in choices]
+        chosen_threshold, best_f1 = max(f1s, key=lambda x: x[1])
+        reason = f"No threshold reaches precision >= {PRECISION_TARGET}. Fallback to max F1 (F1={best_f1:.3f})"
+# Option 2: choose top-K percent
+if TOP_K_PERCENT is not None:
+    # compute threshold that flags top K% by score
+    k = float(TOP_K_PERCENT) / 100.0
+    thr = np.quantile(best_probs, 1.0 - k)
+    chosen_threshold = thr
+    reason = f"Chosen threshold to flag top {TOP_K_PERCENT}% customers (threshold={thr:.4f})"
+
+# If still none (both None), choose threshold maximizing F1
+if chosen_threshold is None:
+    choices = [(t,p,r) for t,p,r in zip(np.append(thresholds, 1.0), np.append(precision, 0), np.append(recall, 0))]
+    f1s = [(t, (2*p*r/(p+r)) if (p+r)>0 else 0) for (t,p,r) in choices]
+    chosen_threshold, best_f1 = max(f1s, key=lambda x: x[1])
+    reason = f"Fallback: threshold maximizing F1 (F1={best_f1:.3f})"
+
+# Final metrics at chosen_threshold
+y_pred = (best_probs >= chosen_threshold).astype(int)
+final_precision = precision_score(y_test, y_pred, zero_division=0)
+final_recall = recall_score(y_test, y_pred, zero_division=0)
+final_f1 = f1_score(y_test, y_pred, zero_division=0)
+n_flagged = int(y_pred.sum()); n_test = len(y_test)
+
+print("Chosen threshold:", chosen_threshold)
+print("Reason:", reason)
+print(f"Final precision={final_precision:.3f}, recall={final_recall:.3f}, f1={final_f1:.3f}, flagged={n_flagged}/{n_test} ({n_flagged/n_test:.3%})")
+
+# ---------- Subgroup analysis ----------
+meta_test = meta_test.reset_index(drop=True)
+meta_test['pred_proba'] = best_probs
+meta_test['pred_label'] = y_pred
+meta_test['true_label'] = y_test.reset_index(drop=True)
+
+# By Device_Type
+device_rows = []
+for d in meta_test['most_common_device'].fillna('UNKNOWN').unique():
+    mask = meta_test['most_common_device'] == d
+    if mask.sum() < 5:
+        continue
+    y_t = meta_test.loc[mask, 'true_label']
+    probs = meta_test.loc[mask, 'pred_proba']
+    ap_g = average_precision_score(y_t, probs) if y_t.sum() > 0 else np.nan
+    preds = (probs >= chosen_threshold).astype(int)
+    device_rows.append({
+        'device': d,
+        'PR_AUC': ap_g,
+        'precision': precision_score(y_t, preds, zero_division=0),
+        'recall': recall_score(y_t, preds, zero_division=0),
+        'f1': f1_score(y_t, preds, zero_division=0),
+        'n': int(mask.sum())
+    })
+device_df = pd.DataFrame(device_rows).sort_values('f1', ascending=False)
+print("Device subgroup performance:")
+display(device_df)
+
+# By City (report top 3 and bottom 3 by F1 among cities with >= 10 samples)
+city_rows = []
+for c in meta_test['city'].fillna('UNKNOWN').unique():
+    mask = meta_test['city'] == c
+    if mask.sum() < 10:
+        continue
+    y_t = meta_test.loc[mask, 'true_label']
+    probs = meta_test.loc[mask, 'pred_proba']
+    ap_g = average_precision_score(y_t, probs) if y_t.sum() > 0 else np.nan
+    preds = (probs >= chosen_threshold).astype(int)
+    city_rows.append({
+        'city': c,
+        'PR_AUC': ap_g,
+        'precision': precision_score(y_t, preds, zero_division=0),
+        'recall': recall_score(y_t, preds, zero_division=0),
+        'f1': f1_score(y_t, preds, zero_division=0),
+        'n': int(mask.sum())
+    })
+city_df = pd.DataFrame(city_rows).sort_values('f1', ascending=False)
+print("Top 3 cities by F1:")
+display(city_df.head(3))
+print("Bottom 3 cities by F1:")
+display(city_df.tail(3))
+
+# ---------- Save churn scores for test snapshots ----------
+out_df = meta_test[['Customer_ID', 'snapshot_date', 'true_label', 'pred_proba', 'pred_label', 'most_common_device', 'city']].copy()
+out_df.to_csv(SAVE_PATH, index=False)
+print("Saved churn scores to:", SAVE_PATH)
+
+# ---------- Feature importance / coefficients ----------
+if chosen_name == "LogisticRegression":
+    pre = best_model.named_steps['preproc']
+    num_feats = NUMERIC_FEATURES
+    ohe = pre.named_transformers_['cat'].named_steps['onehot']
+    cat_cols = ohe.get_feature_names_out(CAT_FEATURES).tolist()
+    feat_names = num_feats + cat_cols
+    coefs = best_model.named_steps['clf'].coef_[0]
+    coef_df = pd.DataFrame({'feature': feat_names, 'coef': coefs}).sort_values('coef', ascending=False)
+    print("Top positive coefficients (increase predicted churn probability):")
+    display(coef_df.head(10))
+    print("Top negative coefficients (reduce predicted churn probability):")
+    display(coef_df.tail(10))
+else:
+    pre = best_model.named_steps['preproc']
+    num_feats = NUMERIC_FEATURES
+    ohe = pre.named_transformers_['cat'].named_steps['onehot']
+    cat_cols = ohe.get_feature_names_out(CAT_FEATURES).tolist()
+    feat_names = num_feats + cat_cols
+    importances = best_model.named_steps['clf'].feature_importances_
+    fi_df = pd.DataFrame({'feature': feat_names, 'importance': importances}).sort_values('importance', ascending=False)
+    print("Top feature importances:")
+    display(fi_df.head(15))
+
+# ---------- Summary ----------
+summary = {
+    'chosen_model': chosen_name,
+    'lr_test_ap': lr_ap,
+    'rf_test_ap': rf_ap,
+    'chosen_threshold': float(chosen_threshold),
+    'final_precision': float(final_precision),
+    'final_recall': float(final_recall),
+    'final_f1': float(final_f1),
+    'n_flagged_test': int(n_flagged),
+    'n_test': int(n_test),
+    'churn_scores_path': SAVE_PATH
+}
+print("Summary:", summary)
